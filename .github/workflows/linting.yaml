@@ -6,35 +6,129 @@ on:
       - master
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.14"
+
 jobs:
   pre-commit:
     name: Pre-commit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare and install deps
         uses: ./.github/actions/install-deps
-
-      - uses: actions/cache@v4
-        name: Cache pre-commit hooks
         with:
-          path: ~/.cache/pre-commit/
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Hook environments (prek) and formatter plugins (dprint) are
+      # downloaded on first use; both only change with their config files.
+      - name: Cache prek hooks and dprint plugins
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/prek/
+            ~/.cache/dprint/
           key: >
-            ${{ format('pre-commit-{0}-{1}-{2}',
-            runner.os,
-            matrix.python-version,
-            hashFiles('.pre-commit-config.yaml')
+            ${{ format('prek-{0}-{1}',
+            env.PYTHON_VERSION,
+            hashFiles('.pre-commit-config.yaml', 'dprint.json')
             ) }}
           restore-keys: |
-            pre-commit-${{ runner.os }}-${{ matrix.python-version }}-
-            pre-commit-${{ runner.os }}-
+            prek-${{ env.PYTHON_VERSION }}-
 
-      - name: Run pre-commit on all files
+      - name: Run prek on all files
         run: |
-          uvx pre-commit run --all-files --show-diff-on-failure --color=always
+          uvx prek run --all-files --show-diff-on-failure --color=always
 
       - name: Run python-typing-update
         run: |
-          uvx pre-commit run --hook-stage manual python-typing-update --all-files --show-diff-on-failure --color=always
+          uvx prek run --hook-stage manual python-typing-update --all-files --show-diff-on-failure --color=always
+
+      - name: Read the installed Home Assistant version
+        id: ha-version
+        run: |
+          version=$(uv run --no-sync python -c 'from homeassistant.const import __version__; print(__version__)')
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Home Assistant source for the quality scale check
+        id: ha-source
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ha-quality-scale/core-${{ steps.ha-version.outputs.version }}.tar.gz
+          key: ha-quality-scale-core-${{ steps.ha-version.outputs.version }}.tar.gz
+
+      # Hassfest skips quality_scale.yaml for custom integrations
+      - name: Check quality scale
+        env:
+          HA_QUALITY_SCALE_CACHE_DIR: ${{ runner.temp }}/ha-quality-scale
+        run: uv run --no-sync python script/check_quality_scale.py
+
+      # The checker validates the archive before putting it at this path.
+      - name: Save Home Assistant source for the quality scale check
+        if: ${{ !cancelled() && steps.ha-source.outcome == 'success' && steps.ha-source.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ha-quality-scale/core-${{ steps.ha-version.outputs.version }}.tar.gz
+          key: ${{ steps.ha-source.outputs.cache-primary-key }}
+
+      - name: Run tests
+        run: uv run pytest -q --cov
+
+      - name: Check coverage
+        run: script/check_coverage
+
+      # Report stats shows this total as the PR's Coverage status. Failing
+      # to save it doesn't fail this required check. Re-running only failed
+      # jobs reuses the other jobs' uploads, so keep them for the 30 days a
+      # run can be re-run.
+      - name: Save total coverage
+        continue-on-error: true
+        run: uv run coverage report --format=total --precision=2 > coverage.txt
+
+      - name: Upload coverage stats
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-stats
+          path: coverage.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  translations:
+    name: Translations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # For PRs, the first parent is the target used in the merge checkout.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Prepare and install deps
+        uses: ./.github/actions/install-deps
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Check translations
+        run: uv run python script/check_translations.py --base-ref HEAD^1 --stats translations.json
+
+      # Report stats summarises these as the PR's Translation coverage
+      # status. See the coverage upload for continue-on-error and retention.
+      - name: Upload translation stats
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: translation-stats
+          path: translations.json
+          if-no-files-found: error
+          retention-days: 30
