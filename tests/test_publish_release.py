@@ -23,6 +23,14 @@ MANIFEST = f"{INTEGRATION}/manifest.json"
 HACS_JSON = {"name": "Google Home", "homeassistant": "2026.1.0", "render_readme": True}
 
 
+def test_branch_hacs_config_uses_source_archive() -> None:
+    """Branch installs must not select a release zip."""
+    config = json.loads((Path(__file__).resolve().parents[1] / "hacs.json").read_text())
+
+    assert "zip_release" not in config
+    assert "filename" not in config
+
+
 def git(*args: str) -> str:
     """Run Git in the checkout."""
     return subprocess.run(
